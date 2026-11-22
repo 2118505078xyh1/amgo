@@ -1,0 +1,15 @@
+# 编译产物
+/amgo.exe
+*.test
+
+# 调试截图（含本机会话路径与标题，不入库）
+/shot-*.png
+
+# 运行日志
+/debug.log
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
