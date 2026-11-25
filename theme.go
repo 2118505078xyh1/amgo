@@ -60,6 +60,8 @@ func agentColorVivid(id string) ui.Color {
 		return ui.Hex("#3B82F6") // 蓝
 	case "argent":
 		return ui.Hex("#E11D48") // 玫红（与 opencode 青、pi 靛蓝拉开区分）
+	case "argentgo":
+		return ui.Hex("#8B5CF6") // 紫（与 Argent 玫红区分）
 	case "zcode":
 		return ui.Hex("#F59E0B") // 琥珀
 	case "kimicli", "kimi":

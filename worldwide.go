@@ -344,12 +344,16 @@ func wwParseApps(text string) ([]RankItem, error) {
 			requests: int64(row.TotalRequests),
 		})
 	}
-	// rank 升序，同 rank 按 tokens 降序。
+	// tokens 降序（与界面展示口径一致；OpenRouter 的 rank 并非按 tokens 排，
+	// 按 rank 升序会在界面上呈现「乱序」）。同分按请求数降序、再按名字升序。
 	sort.SliceStable(ranked, func(i, j int) bool {
-		if ranked[i].rank != ranked[j].rank {
-			return ranked[i].rank < ranked[j].rank
+		if ranked[i].tokens != ranked[j].tokens {
+			return ranked[i].tokens > ranked[j].tokens
 		}
-		return ranked[i].tokens > ranked[j].tokens
+		if ranked[i].requests != ranked[j].requests {
+			return ranked[i].requests > ranked[j].requests
+		}
+		return ranked[i].name < ranked[j].name
 	})
 	if len(ranked) > wwTopN {
 		ranked = ranked[:wwTopN]
@@ -369,7 +373,8 @@ func wwParseApps(text string) ([]RankItem, error) {
 //
 // 解析策略：
 //  1. 先把全页所有 `$R[n]={...}` 对象定义收进表；
-//  2. 用正则定位 `daily:$R[n]=[`，取配对的方括号内容（字符串态感知的括号扫描）；
+//  2. 页面有两处 daily：`usage.daily`（按日期分组的图表数据，只有 date/segments）
+//     和 `leaderboard.daily`（榜单，含 model/name/tokens）。必须锁定后者；
 //  3. 把里面的 `$R[k]` 引用还原成对象，读 model/name/tokens（tokens 乘十亿）；
 //  4. 万一 SSR 结构变了、上面拿不到，退而求其次：扫全页 JSON 数组里含
 //     model/tokens 的对象。两步都拿不到就返回空，不 panic。
@@ -377,7 +382,12 @@ func wwParseOpencode(text string) ([]RankItem, error) {
 	defs := wwDollarRDefs(text)
 
 	rows := []RankItem{}
-	if body, ok := wwArrayAfter(text, "daily"); ok {
+	// 新版页面有两处 daily，先锁定 leaderboard 下的榜单；失败再兼容旧结构。
+	body, ok := wwLeaderboardDaily(text, defs)
+	if !ok {
+		body, ok = wwArrayAfter(text, "daily")
+	}
+	if ok {
 		for _, idx := range wwRefs(body) {
 			obj, ok := defs[idx]
 			if !ok {
@@ -484,6 +494,26 @@ func wwArrayAfter(text, key string) (string, bool) {
 		return "", false
 	}
 	return wwBalanced(text, loc[1]-1, '[', ']')
+}
+
+// wwLeaderboardDaily —— 取 `leaderboard:$R[n]={...daily:$R[m]=[...]...}` 里的 daily 数组内容。
+// 新版 opencode 统计页有两处 daily，必须锁定 leaderboard 下那一处，否则拿到的
+// 是 usage 的 {date,segments} 日期数据，没有 model/tokens 字段。
+func wwLeaderboardDaily(text string, defs map[int]string) (string, bool) {
+	re := regexp.MustCompile(`(?:^|[^0-9A-Za-z_])leaderboard:\$R\[(\d+)\]=\{`)
+	m := re.FindStringSubmatch(text)
+	if m == nil {
+		return "", false
+	}
+	idx, err := strconv.Atoi(m[1])
+	if err != nil {
+		return "", false
+	}
+	obj, ok := defs[idx]
+	if !ok {
+		return "", false
+	}
+	return wwArrayAfter(obj, "daily")
 }
 
 // 按出现顺序取出 body 里的所有 `$R[k]` 引用下标。

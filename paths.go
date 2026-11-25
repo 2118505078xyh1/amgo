@@ -34,6 +34,7 @@ func sessionsRoot() string {
 }
 func kimiHome() string     { return envOr("KIMI_HOME", filepath.Join(homeDir(), ".kimi-code")) }
 func argentHome() string   { return envOr("ARGENT_HOME", filepath.Join(homeDir(), ".argent")) }
+func argentgoHome() string { return envOr("ARGENTGO_HOME", filepath.Join(homeDir(), ".argentgo")) }
 func ompHome() string      { return envOr("OMP_HOME", filepath.Join(homeDir(), ".omp")) }
 func dshHome() string      { return envOr("DSH_HOME", filepath.Join(homeDir(), ".dsh")) }
 func opencodeHome() string { return envOr("OPENCODE_HOME", homeDir()) }

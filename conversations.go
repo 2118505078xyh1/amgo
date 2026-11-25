@@ -9,6 +9,7 @@ package main
 //   - OpenCode ~/.local/share/opencode/opencode.db      SQLite(session_v2 + session_message)
 //   - DSH      ~/.dsh/storages/session_projcache/sessions/*.json   只读索引
 //   - Argent   ~/.argent/sessions/*.jsonl               header + message 行
+//   - ArgentGo ~/.argentgo/sessions/*.jsonl             header/user/usage 行 + .idx 边车
 //   - ZCode    ~/.zcode/cli/db/db.sqlite                session 表，只读
 //   - Kimi CLI ~/.kimi-code/sessions/<ws>/<id>/state.json
 //   - omp      ~/.omp/agent/sessions/--<cwd>--/*.jsonl  title/session/model_change/message
@@ -238,6 +239,14 @@ func convIso(t string) float64 {
 	days := convDaysFromCivil(y, int(mo), int(d))
 	secs := days*86400 + h*3600 + mi*60 + se
 	rest := t[19:]
+	// 跳过小数秒（如 .1951407Z），否则会被下面误当成 ±HH:MM 时区偏移。
+	if len(rest) > 0 && rest[0] == '.' {
+		i := 1
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		rest = rest[i:]
+	}
 	if !strings.HasPrefix(rest, "Z") && len(rest) >= 6 {
 		sign := int64(1)
 		if strings.HasPrefix(rest, "-") {
@@ -353,12 +362,12 @@ func convPiTextOf(message map[string]any) string {
 
 // ---------------------------------------------------------------- 对外入口
 
-// scanConversations —— 扫描全部 9 个 agent 的会话，按 Modified 降序。
+// scanConversations —— 扫描全部 10 个 agent 的会话，按 Modified 降序。
 func scanConversations() []Session {
 	all := make([]Session, 0, 256)
 	scanners := []func() []Session{
 		scanPi, scanClaude, scanCodex, scanOpenCode,
-		scanDsh, scanArgent, scanZcode, scanKimi, scanOmp,
+		scanDsh, scanArgent, scanArgentgo, scanZcode, scanKimi, scanOmp,
 	}
 	for _, fn := range scanners {
 		all = append(all, fn()...)
@@ -384,6 +393,8 @@ func convLabel(agentID string) string {
 		return "DSH"
 	case "argent":
 		return "Argent"
+	case "argentgo":
+		return "ArgentGo"
 	case "zcode":
 		return "ZCode"
 	case "kimicli":
@@ -1092,6 +1103,107 @@ func scanArgent() []Session {
 	return out
 }
 
+// ---------------------------------------------------------------- ArgentGo
+
+// convArgentgoIdx —— 读 <session>.jsonl.idx 边车里的 meta（title / updated / turns）。
+// 边车只是加速用的索引，读不到就回退读 jsonl 本体，绝不影响展示。
+func convArgentgoIdx(file string) map[string]any {
+	data, err := os.ReadFile(file + ".idx")
+	if err != nil {
+		return nil
+	}
+	doc := convParseMap(string(data))
+	if doc == nil {
+		return nil
+	}
+	return convAsMap(doc["meta"])
+}
+
+// scanArgentgo —— 扫 ~/.argentgo/sessions/*.jsonl。
+// 格式：每行 {"id","parent","ts","kind","data"}；kind 有 header / user / usage / turn / stats。
+// 标题优先取 .idx 的 meta.title，其次 header.data.title；时间取 .idx 的 meta.updated
+// 或最后一条记录的 ts；消息数取 user 行数（与界面其它 agent 的口径一致）。
+func scanArgentgo() []Session {
+	root := filepath.Join(argentgoHome(), "sessions")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	out := make([]Session, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".jsonl") {
+			continue
+		}
+		file := filepath.Join(root, e.Name())
+		id := convFileStem(file)
+		if id == "" {
+			continue
+		}
+		st, err := os.Stat(file)
+		if err != nil || st.IsDir() {
+			continue
+		}
+
+		title, model := "", ""
+		modified := 0.0
+		turns := 0
+		if meta := convArgentgoIdx(file); meta != nil {
+			title = strings.TrimSpace(convAsStr(meta["title"]))
+			turns = convAsInt(meta["turns"])
+			if u := convAsStr(meta["updated"]); u != "" {
+				modified = convIso(u)
+			}
+		}
+
+		users := 0
+		if data, rerr := os.ReadFile(file); rerr == nil {
+			for i, raw := range bytes.Split(data, []byte{'\n'}) {
+				rec := convParseMap(strings.TrimSpace(string(raw)))
+				if rec == nil {
+					continue
+				}
+				if ts := convAsStr(rec["ts"]); ts != "" {
+					if sec := convIso(ts); sec > modified {
+						modified = sec
+					}
+				}
+				if i == 0 && convAsStr(rec["kind"]) == "header" {
+					if title == "" {
+						title = strings.TrimSpace(convAsStr(convAsMap(rec["data"])["title"]))
+					}
+					continue
+				}
+				switch convAsStr(rec["kind"]) {
+				case "user":
+					users++
+				case "usage":
+					if m := convAsStr(convAsMap(rec["data"])["model"]); m != "" {
+						model = m
+					}
+				}
+			}
+		}
+
+		msgs := users
+		if msgs == 0 {
+			msgs = turns
+		}
+		if title == "" {
+			title = "ArgentGo · " + convShortID(id)
+		} else {
+			title = convTidy(title)
+		}
+		if modified <= 0 {
+			modified = convMtimeSecs(st)
+		}
+		out = append(out, Session{
+			Agent: "argentgo", ID: id, Title: title,
+			Model: model, Messages: msgs, Modified: modified, Size: st.Size(), Path: file,
+		})
+	}
+	return out
+}
+
 // ---------------------------------------------------------------- ZCode（SQLite 只读）
 
 func scanZcode() []Session {
@@ -1355,6 +1467,18 @@ func convArgentBin() string {
 	return "argent"
 }
 
+// convArgentgoBin —— ARGENTGO_BIN > ~/.local/bin/argentgo.exe > PATH 上的 argentgo。
+func convArgentgoBin() string {
+	if v := strings.TrimSpace(os.Getenv("ARGENTGO_BIN")); v != "" {
+		return v
+	}
+	native := filepath.Join(homeDir(), ".local", "bin", "argentgo.exe")
+	if st, err := os.Stat(native); err == nil && !st.IsDir() {
+		return native
+	}
+	return "argentgo"
+}
+
 func convKimiExe() string {
 	if v := strings.TrimSpace(os.Getenv("KIMI_BIN")); v != "" {
 		return v
@@ -1448,6 +1572,15 @@ func convOpenCommand(s Session) string {
 			return ""
 		}
 		return convBuildCmdline([]string{convArgentBin(), "-r", f})
+	case "argentgo":
+		if s.ID == "" {
+			return ""
+		}
+		parts := []string{convArgentgoBin(), "--session", s.ID}
+		if s.Cwd != "" {
+			parts = append(parts, "-C", s.Cwd)
+		}
+		return convBuildCmdline(parts)
 	case "zcode":
 		return convBuildCmdline([]string{convZcodeExe()})
 	case "kimicli":
@@ -1484,6 +1617,11 @@ func convSendToRecycleBin(path string, isDir bool) error {
 	return nil
 }
 
+// convCanDelete —— 该会话能否从界面删除。DSH / ZCode 的会话只存在它们自己的数据里。
+func convCanDelete(s Session) bool {
+	return s.Agent != "dsh" && s.Agent != "zcode"
+}
+
 // convDelete —— 把会话移到回收站。跨目录 / 非会话文件 / 仅存于数据库的会话一律拒绝。
 func convDelete(s Session) error {
 	switch s.Agent {
@@ -1518,6 +1656,8 @@ func convDelete(s Session) error {
 		root = codexSessionsDir()
 	case "argent":
 		root = filepath.Join(argentHome(), "sessions")
+	case "argentgo":
+		root = filepath.Join(argentgoHome(), "sessions")
 	case "omp":
 		root = filepath.Join(ompHome(), "agent", "sessions")
 	case "kimicli":
@@ -1552,5 +1692,17 @@ func convDelete(s Session) error {
 			return errors.New("拒绝操作：不是 .jsonl/.json 会话文件")
 		}
 	}
-	return convSendToRecycleBin(s.Path, info.IsDir())
+	if err := convSendToRecycleBin(s.Path, info.IsDir()); err != nil {
+		return err
+	}
+	// ArgentGo 的 .idx / .append.lock 边车跟着主文件一起进回收站，避免留下过期索引。
+	if s.Agent == "argentgo" {
+		for _, suffix := range []string{".idx", ".append.lock"} {
+			side := s.Path + suffix
+			if _, e := os.Stat(side); e == nil {
+				_ = convSendToRecycleBin(side, false)
+			}
+		}
+	}
+	return nil
 }

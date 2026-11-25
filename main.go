@@ -32,7 +32,7 @@ var tabLabels = []string{"对话管理", "agent更新", "全球热门"}
 var convAgentLabels = []struct{ id, label string }{
 	{"", "全部"}, {"pi", "Pi"}, {"claude", "Claude"}, {"codex", "Codex"},
 	{"opencode", "OpenCode"}, {"dsh", "DSH"}, {"argent", "Argent"},
-	{"zcode", "ZCode"}, {"kimicli", "Kimi CLI"}, {"omp", "omp"},
+	{"argentgo", "ArgentGo"}, {"zcode", "ZCode"}, {"kimicli", "Kimi CLI"}, {"omp", "omp"},
 }
 
 const (
@@ -54,7 +54,8 @@ type app struct {
 	convFilter    string
 	convPage      int
 	convCounts    map[string]int
-	confirm       *Session
+	pendingDelete []Session        // 待确认删除（单选 / 多选统一走这里）
+	convSelected  map[string]*bool // 多选勾选状态，key = sessionKey
 	convUpdatedAt int64
 
 	// 更新
@@ -84,7 +85,7 @@ func main() {
 	if os.Getenv("MYGO_GPU") == "" {
 		_ = os.Setenv("MYGO_GPU", "0")
 	}
-	a := &app{convFilter: "", convCounts: map[string]int{}}
+	a := &app{convFilter: "", convCounts: map[string]int{}, convSelected: map[string]*bool{}}
 	// 初始页签可用 AMGO_TAB 指定（对话/更新/全球热门），方便截图与调试。
 	switch strings.ToLower(strings.TrimSpace(envOr("AMGO_TAB", ""))) {
 	case "agents", "update", "更新":
@@ -271,6 +272,43 @@ func (a *app) view(c *ui.Context) {
 
 // ---------- 对话页 ----------
 
+// sessionKey —— 会话在多选状态里的唯一标识（agent + id + 路径）。
+func sessionKey(s Session) string {
+	return s.Agent + "|" + s.ID + "|" + s.Path
+}
+
+// selectedFlag —— 返回稳定的 *bool 供 ui.Checkbox 绑定（map 值不能取地址）。
+func (a *app) selectedFlag(s Session) *bool {
+	key := sessionKey(s)
+	if p, ok := a.convSelected[key]; ok {
+		return p
+	}
+	p := new(bool)
+	a.convSelected[key] = p
+	return p
+}
+
+// selectedSessions —— 当前勾选中的会话，按原始列表顺序返回。
+func (a *app) selectedSessions() []Session {
+	out := make([]Session, 0, 8)
+	for _, s := range a.sessions {
+		if !convCanDelete(s) {
+			continue
+		}
+		if p, ok := a.convSelected[sessionKey(s)]; ok && *p {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// clearSelection —— 清掉所有勾选。保留指针本身，避免正在绑定的 Checkbox 失效。
+func (a *app) clearSelection() {
+	for _, p := range a.convSelected {
+		*p = false
+	}
+}
+
 func (a *app) chatView(c *ui.Context) {
 	t := c.Theme()
 	ico := icons
@@ -349,28 +387,69 @@ func (a *app) chatView(c *ui.Context) {
 			ui.Text(c, a.convErr).TextColor(t.Danger).Padding(6, 20)
 		}
 
-		// 删除确认横幅
-		if a.confirm != nil {
-			s := *a.confirm
+		// 删除确认横幅（单选 / 批量统一）
+		if len(a.pendingDelete) > 0 {
+			pending := a.pendingDelete
+			label := ""
+			if len(pending) == 1 {
+				label = fmt.Sprintf("删除对话「%s」？会话文件会移进系统回收站。", trunc(pending[0].Title, 36))
+			} else {
+				label = fmt.Sprintf("删除选中的 %d 条对话？所有会话文件都会移进系统回收站。", len(pending))
+			}
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(4, 22, 0, 22).Padding(12, 16).Radius(10).
 				Background(t.Surface).Border(1, t.Danger).Children(func() {
 				ui.Icon(c, ico.trash).FontSize(16).TextColor(t.Danger)
-				ui.Textf(c, "删除对话「%s」？会话文件会移进系统回收站。", trunc(s.Title, 36)).FontSize(13)
+				ui.Text(c, label).FontSize(13)
 				ui.Spacer(c)
 				if ui.Button(c, "取消").Padding(7, 14).Clicked() {
-					a.confirm = nil
+					a.pendingDelete = nil
 				}
 				del := ui.Button(c, "").Padding(7, 14).Radius(8).Gradient(ui.Hex("#EF4444"), ui.Hex("#DC2626"), 135).Label("确认删除")
 				del.Children(func() { ui.Text(c, "确认删除").FontSize(12).Bold().TextColor(ui.Hex("#FFFFFF")) })
 				if del.Clicked() {
-					err := convDelete(s)
-					if err != nil {
-						a.toastMsg("删除失败："+err.Error(), true)
-					} else {
-						a.toastMsg("已删除，会话已移入回收站", false)
-						a.reloadConversations()
+					ok, failed := 0, 0
+					for _, s := range pending {
+						if err := convDelete(s); err != nil {
+							failed++
+						} else {
+							ok++
+						}
 					}
-					a.confirm = nil
+					if failed > 0 {
+						a.toastMsg(fmt.Sprintf("已删除 %d 条，%d 条失败", ok, failed), true)
+					} else {
+						a.toastMsg(fmt.Sprintf("已删除 %d 条，会话已移进回收站", ok), false)
+					}
+					a.clearSelection()
+					a.pendingDelete = nil
+					a.reloadConversations()
+				}
+			})
+		}
+
+		// 批量操作栏（勾选任意会话后出现）
+		selected := a.selectedSessions()
+		if len(selected) > 0 {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(4, 22, 0, 22).Padding(10, 16).Radius(10).
+				Background(t.Surface).Border(1, brandIndigo).Children(func() {
+				ui.Icon(c, ico.check).FontSize(14).TextColor(brandIndigo)
+				ui.Textf(c, "已选 %d 条", len(selected)).FontSize(13).Bold().TextColor(brandIndigo)
+				ui.Spacer(c)
+				if ui.Button(c, "全选本页").Padding(6, 12).Clicked() {
+					for _, s := range pageRows {
+						if convCanDelete(s) {
+							flag := a.selectedFlag(s)
+							*flag = true
+						}
+					}
+				}
+				if ui.Button(c, "取消选择").Padding(6, 12).Clicked() {
+					a.clearSelection()
+				}
+				del := ui.Button(c, "").Padding(6, 12).Radius(8).Gradient(ui.Hex("#EF4444"), ui.Hex("#DC2626"), 135).Label("批量删除")
+				del.Children(func() { ui.Text(c, "批量删除").FontSize(12).Bold().TextColor(ui.Hex("#FFFFFF")) })
+				if del.Clicked() {
+					a.pendingDelete = selected
 				}
 			})
 		}
@@ -408,6 +487,9 @@ func (a *app) sessionRow(c *ui.Context, s Session) {
 	cell := ui.Column(c).Gap(0).Label(s.Title)
 	cell.Children(func() {
 		ui.Row(c).Gap(14).AlignItems(ui.Center).Padding(8, 10).Children(func() {
+			if convCanDelete(s) {
+				ui.Checkbox(c, a.selectedFlag(s), "")
+			}
 			ui.Column(c).Gap(3).Grow(1).Children(func() {
 				// 第一行：agent 名字 + 对话名字
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -429,14 +511,14 @@ func (a *app) sessionRow(c *ui.Context, s Session) {
 				mygo.Clipboard.WriteText(convOpenCommand(s))
 				a.toastMsg("已复制打开命令（含工作目录），粘到终端即可", false)
 			}
-			if s.Agent != "zcode" && s.Agent != "dsh" {
+			if convCanDelete(s) {
 				del := ui.Button(c, "").Padding(6, 10).Radius(7).Label("删除")
 				del.Children(func() {
 					ui.Icon(c, ico.trash).FontSize(12).TextColor(t.Danger)
 					ui.Text(c, "删除").FontSize(12).TextColor(t.Danger)
 				})
 				if del.Clicked() {
-					a.confirm = &s
+					a.pendingDelete = []Session{s}
 				}
 			}
 		})
@@ -473,6 +555,8 @@ func agentInitial(id string) string {
 		return "D"
 	case "argent":
 		return "A"
+	case "argentgo":
+		return "Ag"
 	case "zcode":
 		return "Z"
 	case "kimicli", "kimi":

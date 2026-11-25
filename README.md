@@ -9,7 +9,7 @@
 
 | 页面 | 功能 |
 | --- | --- |
-| **对话管理** | 汇总本机各 agent 的会话记录，按 agent 过滤、分页浏览；可复制打开命令或直接删除会话 |
+| **对话管理** | 汇总本机各 agent 的会话记录，按 agent 过滤、分页浏览；可复制打开命令，支持勾选多条批量删除（会话文件移入回收站） |
 | **agent更新** | 检测已安装 agent 的当前版本与 npm 最新版本，生成/执行更新命令，显示最近刷新时间 |
 | **全球热门** | 展示 OpenRouter 模型榜、opencode 日榜、OpenRouter 应用榜，带 24 小时缓存 |
 
@@ -17,7 +17,7 @@
 
 ## 支持的 agent
 
-Pi、OpenCode、Claude Code、Codex、omp、DSH、Argent、ZCode、Kimi。
+Pi、OpenCode、Claude Code、Codex、omp、DSH、Argent、ArgentGo、ZCode、Kimi。
 会话数据均从各 agent 的标准用户目录读取，不上传、不联网发送。
 
 ## 构建

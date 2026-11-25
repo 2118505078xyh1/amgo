@@ -2,7 +2,7 @@ package main
 
 // Session —— 各 agent 会话的统一视图（对应 Rust conversations::Session）。
 type Session struct {
-	Agent    string // agent id: pi / claude / codex / opencode / dsh / argent / zcode / kimicli / omp
+	Agent    string // agent id: pi / claude / codex / opencode / dsh / argent / argentgo / zcode / kimicli / omp
 	ID       string // agent 自己的会话 ID
 	Title    string
 	Cwd      string
