@@ -67,7 +67,9 @@ func agentColorVivid(id string) ui.Color {
 	case "kimicli", "kimi":
 		return ui.Hex("#EC4899") // 粉
 	case "omp", "pi":
-		return ui.Hex("#6366F1") // 靛蓝
+		return ui.Hex("#6366F1")
+	case "rpi":
+		return ui.Hex("#10B981") // 青绿（与 pi 的靛蓝拉开区分）
 	default:
 		return ui.Hex("#64748B")
 	}

@@ -37,6 +37,21 @@ func argentHome() string   { return envOr("ARGENT_HOME", filepath.Join(homeDir()
 func argentgoHome() string { return envOr("ARGENTGO_HOME", filepath.Join(homeDir(), ".argentgo")) }
 func ompHome() string      { return envOr("OMP_HOME", filepath.Join(homeDir(), ".omp")) }
 func dshHome() string      { return envOr("DSH_HOME", filepath.Join(homeDir(), ".dsh")) }
+func rpiHome() string      { return envOr("RPI_HOME", filepath.Join(homeDir(), ".rpi")) }
+
+// rpiAgentDir —— rpi 上游用 RPI_CODING_AGENT_DIR 覆盖 agent 目录（默认 ~/.rpi/agent）；
+// RPI_AGENT_DIR 为旧写法兼容。
+func rpiAgentDir() string {
+	return envOr("RPI_CODING_AGENT_DIR", envOr("RPI_AGENT_DIR", filepath.Join(rpiHome(), "agent")))
+}
+
+// rpiSessionsRoot —— rpi 上游用 RPI_CODING_AGENT_SESSION_DIR 指定会话目录
+// （RPI_SESSION_DIR 为旧写法兼容）。注意：rpi CLI 默认把会话写在「当前项目」的
+// <.cwd>/.rpi/sessions 下，而不是全局目录 —— 要在本面板里汇总显示，需把该环境变量
+// 指向一个统一的目录，或用 --session-dir 启动 rpi。
+func rpiSessionsRoot() string {
+	return envOr("RPI_CODING_AGENT_SESSION_DIR", envOr("RPI_SESSION_DIR", filepath.Join(rpiHome(), "sessions")))
+}
 func opencodeHome() string { return envOr("OPENCODE_HOME", homeDir()) }
 
 func claudeProjectsDir() string { return filepath.Join(homeDir(), ".claude", "projects") }
@@ -50,6 +65,9 @@ func opencodeDBPath() string {
 }
 
 func appDataDir() string { return envOr("APPDATA", filepath.Join(homeDir(), "AppData", "Roaming")) }
+func localAppDataDir() string {
+	return envOr("LOCALAPPDATA", filepath.Join(homeDir(), "AppData", "Local"))
+}
 
 func kimiDesktopSessionIndex() string {
 	return filepath.Join(appDataDir(), "kimi-desktop", "daimon-share", "daimon", "runtime", "kimi-code", "home", "session_index.jsonl")

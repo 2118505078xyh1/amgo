@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -69,5 +68,3 @@ func clampInt(v, lo, hi int) int {
 	}
 	return v
 }
-
-var _ = strings.TrimSpace

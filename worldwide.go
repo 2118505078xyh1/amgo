@@ -134,15 +134,6 @@ func wwPersistLocked() {
 	_ = os.Rename(name, file) // Windows 上 Go 的 Rename 会替换已存在的目标
 }
 
-// clearWorldwideCache —— 清掉内存 + 磁盘缓存。
-func clearWorldwideCache() {
-	wwEnsureLoaded()
-	wwCacheMu.Lock()
-	wwCache = make(map[string]wwCacheEntry)
-	wwPersistLocked()
-	wwCacheMu.Unlock()
-}
-
 // ---------------------------------------------------------------- 网络
 
 // 统一用标准库 net/http，带超时和浏览器 UA。client 可并发复用。
@@ -690,14 +681,15 @@ type wwCardResult struct {
 }
 
 // 命中新鲜缓存就直接用；否则抓取，成功则更新缓存并落盘，失败则回退旧缓存。
-func wwGetCard(key, url string, parse func(string) ([]RankItem, error)) wwCardResult {
+// force=true 时跳过「新鲜缓存」短路，强制重抓，但仍保留旧条目作为失败回退。
+func wwGetCard(key, url string, parse func(string) ([]RankItem, error), force bool) wwCardResult {
 	now := nowMS()
 
 	wwCacheMu.Lock()
 	entry, hit := wwCache[key]
 	wwCacheMu.Unlock()
 
-	if hit && now-entry.At < wwCacheTTL.Milliseconds() {
+	if hit && !force && now-entry.At < wwCacheTTL.Milliseconds() {
 		return wwCardResult{items: wwFromCacheItems(entry.Items), at: entry.At}
 	}
 
@@ -744,6 +736,13 @@ func wwNonNil(s []RankItem) []RankItem {
 	return s
 }
 
+// wwSortDesc —— 兜底排序：不管数据来自新抓取还是磁盘旧缓存，界面一律 tokens 降序。
+// （旧版本存下的缓存是 OpenRouter 的 rank 顺序，不重排会在界面上显示成乱序。）
+func wwSortDesc(items []RankItem) []RankItem {
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Tokens > items[j].Tokens })
+	return items
+}
+
 // 取各卡里最旧的抓取时间：任一卡回退旧缓存时，整体 FetchedAt 仍是旧的。
 func wwMinAt(vals ...int64) int64 {
 	var m int64
@@ -765,9 +764,6 @@ func wwMinAt(vals ...int64) int64 {
 // 三个源并发抓取；每张卡独立成败。只有三张都失败且都没有旧缓存时才返回 error。
 func loadWorldwide(force bool) (WorldwideData, error) {
 	wwEnsureLoaded()
-	if force {
-		clearWorldwideCache()
-	}
 
 	type job struct {
 		key   string
@@ -787,16 +783,16 @@ func loadWorldwide(force bool) (WorldwideData, error) {
 		i, j := i, j
 		go func() {
 			defer wg.Done()
-			res[i] = wwGetCard(j.key, j.url, j.parse)
+			res[i] = wwGetCard(j.key, j.url, j.parse, force)
 		}()
 	}
 	wg.Wait()
 
 	m, o, a := res[0], res[1], res[2]
 	data := WorldwideData{
-		Models:    wwNonNil(m.items),
-		Opencode:  wwNonNil(o.items),
-		Apps:      wwNonNil(a.items),
+		Models:    wwSortDesc(wwNonNil(m.items)),
+		Opencode:  wwSortDesc(wwNonNil(o.items)),
+		Apps:      wwSortDesc(wwNonNil(a.items)),
 		FetchedAt: wwMinAt(m.at, o.at, a.at),
 	}
 

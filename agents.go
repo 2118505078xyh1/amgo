@@ -37,9 +37,10 @@ type agentDef struct {
 	shape string // top / nested / toml / yaml-nested
 }
 
-// agentsRegistry —— 与 Rust AGENTS 完全一致，只有五个。
+// agentsRegistry —— Pi 系加上 rpi。
 var agentsRegistry = []agentDef{
 	{id: "pi", name: "Pi", file: ".pi/agent/settings.json", shape: "nested"},
+	{id: "rpi", name: "rpi", file: ".rpi/agent/settings.json", shape: "rpi"},
 	{id: "opencode", name: "OpenCode", file: ".config/opencode/opencode.json", shape: "top"},
 	{id: "claude-code", name: "Claude Code", file: ".claude/settings.json", shape: "top"},
 	{id: "codex", name: "Codex", file: ".codex/config.toml", shape: "toml"},
@@ -56,6 +57,8 @@ type agentOp struct {
 
 var agentOps = []agentOp{
 	{apiID: "pi", agentID: "pi", pkg: "@earendil-works/pi-coding-agent", update: "update"},
+	// rpi 是原生 bin（不走 npm），最新版优先读 ~/.rpi/agent/update-check.json。
+	{apiID: "rpi", agentID: "rpi", pkg: "", update: "update"},
 	{apiID: "claude", agentID: "claude-code", pkg: "@anthropic-ai/claude-code", update: "update"},
 	{apiID: "codex", agentID: "codex", pkg: "@openai/codex", update: "update"},
 	{apiID: "opencode", agentID: "opencode", pkg: "@opencode/cli", update: "upgrade"},
@@ -69,14 +72,14 @@ const (
 
 // ============================================================ 检测入口
 
-// detectAgents —— 检测全部 agent，共 8 行：
+// detectAgents —— 检测全部 agent，共 9 行：
 //
-//	pi / opencode / claude-code / codex / omp（配置文件存在 = installed），
+//	pi / rpi / opencode / claude-code / codex / omp（配置文件存在 = installed），
 //	再追加 dsh / zcode / kimicli。
 //
 // 版本检测（网络 + 子进程）并发跑，别串行拖到面板超时。
 func detectAgents() []AgentStatus {
-	rows := make([]AgentStatus, 0, 8)
+	rows := make([]AgentStatus, 0, 9)
 	for _, def := range agentsRegistry {
 		rows = append(rows, detectConfigAgent(def))
 	}
@@ -118,6 +121,9 @@ func detectOne(a AgentStatus) AgentStatus {
 	case "pi":
 		current = agentBinVersion(agentBinPath("pi"), 20*time.Second)
 		latest = npmLatestVersion("@earendil-works/pi-coding-agent")
+	case "rpi":
+		current = agentBinVersion(rpiExePath(), 20*time.Second)
+		latest = rpiLatestVersion()
 	case "claude", "claude-code":
 		current = agentBinVersion(agentBinPath("claude"), 20*time.Second)
 		latest = npmLatestVersion("@anthropic-ai/claude-code")
@@ -147,8 +153,81 @@ func detectOne(a AgentStatus) AgentStatus {
 
 	a.Version = strings.TrimSpace(current)
 	a.Latest = strings.TrimSpace(latest)
-	a.Updatable = a.Version != "" && a.Latest != "" && a.Version != a.Latest
+	a.Updatable = a.Version != "" && a.Latest != "" && versionNewer(a.Latest, a.Version)
 	return a
+}
+
+// versionNewer —— latest 是否确实比 current 新。
+//
+// 不能用简单的字符串不等来判断「可更新」：像 DSH 这类通道，本机装的是 0.2.3-alpha.2
+// 而 feed 里「最新」是 0.2.2-rc.5（更旧），字符串不等会把「可降级」误报成「可更新」。
+// 这里做足够用的语义比较：先比点分数字，再按 semver 预发布规则（有后缀 < 无后缀）。
+// 解析不出数字时退回字符串不等。
+func versionNewer(latest, current string) bool {
+	ln, lp := splitVersion(latest)
+	cn, cp := splitVersion(current)
+	if len(ln) == 0 || len(cn) == 0 {
+		return latest != "" && current != "" && latest != current
+	}
+	n := len(ln)
+	if len(cn) > n {
+		n = len(cn)
+	}
+	for i := 0; i < n; i++ {
+		a, b := 0, 0
+		if i < len(ln) {
+			a = ln[i]
+		}
+		if i < len(cn) {
+			b = cn[i]
+		}
+		if a != b {
+			return a > b
+		}
+	}
+	// 数字部分相同：有预发布后缀的比正式版旧。
+	if lp == cp {
+		return false
+	}
+	if lp == "" {
+		return true
+	}
+	if cp == "" {
+		return false
+	}
+	return lp > cp
+}
+
+// splitVersion —— "v1.2.3-beta.1+build" → ([1,2,3], "beta.1")。
+func splitVersion(v string) ([]int, string) {
+	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "v"))
+	if v == "" {
+		return nil, ""
+	}
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	pre := ""
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		pre = v[i+1:]
+		v = v[:i]
+	}
+	parts := strings.Split(v, ".")
+	nums := make([]int, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			return nil, ""
+		}
+		n := 0
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return nil, ""
+			}
+			n = n*10 + int(c-'0')
+		}
+		nums = append(nums, n)
+	}
+	return nums, pre
 }
 
 // detectConfigAgent —— 配置文件在不在 = 装没装；在的话顺带读模型 / effort。
@@ -156,6 +235,12 @@ func detectOne(a AgentStatus) AgentStatus {
 func detectConfigAgent(def agentDef) AgentStatus {
 	path := filepath.Join(homeDir(), filepath.FromSlash(def.file))
 	st := AgentStatus{ID: def.id, Name: def.name, Installed: isAgentFile(path), Path: path}
+	// 配置在但可执行文件不在 —— 那就是卸载残留（例：别的工具顺手写了 ~/.claude/settings.json），
+	// 不算装。claude-code 就是踩过这个坑：UI 里一直留着一个卸干净的 Claude。
+	if st.Installed && def.id == "claude-code" && !agentBinaryExists("claude") {
+		st.Installed = false
+		return st
+	}
 	if !st.Installed {
 		return st
 	}
@@ -179,6 +264,14 @@ func detectConfigAgent(def agentDef) AgentStatus {
 	case "toml":
 		st.Model = tomlAgentGet(string(text), "model")
 		st.Effort = tomlAgentGet(string(text), "model_reasoning_effort")
+	case "rpi":
+		var v map[string]interface{}
+		if e := json.Unmarshal(text, &v); e != nil {
+			st.Error = fmt.Sprintf("JSON 解析失败：%v", e)
+		} else {
+			st.Model = agentJSONPath(v, "defaultModel")
+			st.Effort = agentJSONPath(v, "defaultThinkingLevel")
+		}
 	case "yaml-nested":
 		st.Model = yamlChildAgentGet(string(text), "modelRoles", "default")
 	}
@@ -289,9 +382,36 @@ func agentBinPath(id string) string {
 		return npmGlobalBinPath("omp")
 	case "kimi":
 		return kimiExePath()
+	case "rpi":
+		return rpiExePath()
 	default:
 		return npmGlobalBinPath(id)
 	}
+}
+
+// rpiExePath —— 原生 bin：%LOCALAPPDATA%\Programs\rpi\rpi.exe > PATH 里的 rpi。
+func rpiExePath() string {
+	if v := strings.TrimSpace(os.Getenv("RPI_EXE")); v != "" {
+		return v
+	}
+	p := filepath.Join(localAppDataDir(), "Programs", "rpi", "rpi.exe")
+	if isAgentFile(p) {
+		return p
+	}
+	return "rpi"
+}
+
+// agentBinaryExists —— 可执行文件真的在不在（绝对路径看文件，命令名查 PATH）。
+func agentBinaryExists(id string) bool {
+	p := agentBinPath(id)
+	if p == "" {
+		return false
+	}
+	if filepath.IsAbs(p) {
+		return isAgentFile(p)
+	}
+	_, err := exec.LookPath(p)
+	return err == nil
 }
 
 // npmGlobalBinPath —— npm 全局安装目录里的 .cmd；找不到就用命令名本身。
@@ -351,29 +471,26 @@ var agVersionRE = regexp.MustCompile(`\d+(?:\.\d+)+`)
 
 func firstAgentVersion(text string) string { return agVersionRE.FindString(text) }
 
-// firstFullAgentVersion —— DSH 的版本带 -rc.3 这种预发布后缀，不能只取数字部分，
-// 否则会被误判成「可更新」。和 Rust first_full_version 一致。
-func firstFullAgentVersion(text string) string {
-	for _, tok := range strings.Fields(text) {
-		t := strings.TrimSpace(tok)
-		t = strings.TrimPrefix(t, "v")
-		t = strings.Trim(t, ",;()")
-		core := t
-		if i := strings.IndexAny(core, "-+"); i >= 0 {
-			core = core[:i]
+// DSH 的 --version 输出常常夹杂 Electron / 更新器的日志，例如：
+//
+//	Staging percentage: 1, percentage: 0.021424560114141684, user id: …
+//	Update for version 0.2.3-alpha.2 is not available (latest version: 0.2.2-rc.5, downgrade …)
+//
+// 如果只是「第一个像版本的数字」，就会把百分比 0.0214… 当成版本号。
+// 因此这里优先匹配带 "version" 关键字的行，其次只接受整行就是一个三段式版本号的行，
+// 既保留 -rc.3 这类预发布后缀，又不会被百分比 / 时间戳误导。
+var (
+	dshVersionLineRE = regexp.MustCompile(`(?i)\bversion[:\s]+v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.\-]+)?)`)
+	dshBareVersionRE = regexp.MustCompile(`^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)$`)
+)
+
+func dshExtractVersion(text string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if m := dshVersionLineRE.FindStringSubmatch(line); m != nil {
+			return m[1]
 		}
-		if core == "" || core[0] < '0' || core[0] > '9' || strings.Count(core, ".") < 1 {
-			continue
-		}
-		ok := true
-		for _, c := range core {
-			if !((c >= '0' && c <= '9') || c == '.') {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return t
+		if m := dshBareVersionRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			return m[1]
 		}
 	}
 	return ""
@@ -395,9 +512,9 @@ func dshVersionOf(exe string) string {
 		stdout, stderr, failed := runAgentCmd(exe, args, 20*time.Second,
 			map[string]string{"ELECTRON_RUN_AS_NODE": "1"})
 		if !failed {
-			v := firstFullAgentVersion(stdout)
+			v := dshExtractVersion(stdout)
 			if v == "" {
-				v = firstFullAgentVersion(stderr)
+				v = dshExtractVersion(stderr)
 			}
 			if v != "" {
 				return v
@@ -434,7 +551,7 @@ func dshVersionFromStream(exe string) string {
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
-			if v := firstFullAgentVersion(sc.Text()); v != "" {
+			if v := dshExtractVersion(sc.Text()); v != "" {
 				select {
 				case result <- v:
 				default:
@@ -580,6 +697,68 @@ func fetchLatestVersionFromURL(url string) string {
 		return ""
 	}
 	return strings.TrimSpace(body.Version)
+}
+
+// rpiLatestVersion —— rpi 的最新版：
+//
+//  1. 先读 rpi 自己启动时写下的 ~/.rpi/agent/update-check.json（零网络，最贴它自己的口径）；
+//  2. 文件不在/是大老的痕迹时，回退 GitHub releases/latest 的 tag（缓存 1 小时）。
+//
+// 注意：不能用 `rpi update` 去探版本 —— 那会真的执行更新。
+func rpiLatestVersion() string {
+	const cacheKey = "rpi"
+	agLatestMu.Lock()
+	if e, ok := agLatestCache[cacheKey]; ok && nowMS()-e.at < agLatestTTLMS {
+		v := e.version
+		agLatestMu.Unlock()
+		return v
+	}
+	agLatestMu.Unlock()
+
+	version := ""
+	if data, err := os.ReadFile(filepath.Join(rpiAgentDir(), "update-check.json")); err == nil {
+		var body struct {
+			RpiLatest string `json:"rpiLatest"`
+		}
+		if json.Unmarshal(data, &body) == nil {
+			version = strings.TrimSpace(body.RpiLatest)
+		}
+	}
+	if version == "" {
+		version = fetchGithubLatestTag(`https://api.github.com/repos/bigfish1913/pi-rust/releases/latest`)
+	}
+
+	if version != "" {
+		agLatestMu.Lock()
+		agLatestCache[cacheKey] = agLatestEntry{at: nowMS(), version: version}
+		agLatestMu.Unlock()
+	}
+	return version
+}
+
+// fetchGithubLatestTag —— GitHub releases/latest 的 tag_name，去掉前缀 v。
+func fetchGithubLatestTag(url string) string {
+	client := &http.Client{Timeout: 8 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	var body struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(body.TagName), "v")
 }
 
 // DSH nightly feed：version + path（安装包地址）。只在拿到版本时缓存 1 小时。

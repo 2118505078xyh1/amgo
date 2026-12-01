@@ -30,7 +30,7 @@ var tabLabels = []string{"对话管理", "agent更新", "全球热门"}
 
 // 会话筛选：id -> label。空 id = 全部。
 var convAgentLabels = []struct{ id, label string }{
-	{"", "全部"}, {"pi", "Pi"}, {"claude", "Claude"}, {"codex", "Codex"},
+	{"", "全部"}, {"pi", "Pi"}, {"rpi", "rpi"}, {"claude", "Claude"}, {"codex", "Codex"},
 	{"opencode", "OpenCode"}, {"dsh", "DSH"}, {"argent", "Argent"},
 	{"argentgo", "ArgentGo"}, {"zcode", "ZCode"}, {"kimicli", "Kimi CLI"}, {"omp", "omp"},
 }
@@ -129,9 +129,19 @@ func (a *app) reloadConversations() {
 		for _, s := range sessions {
 			counts[s.Agent]++
 		}
+		// 只保留仍然存在的会话的勾选状态，避免 convSelected 随刷新无限增长。
+		valid := make(map[string]bool, len(sessions))
+		for _, s := range sessions {
+			valid[sessionKey(s)] = true
+		}
 		a.win.Update(func() {
 			a.sessions = sessions
 			a.convCounts = counts
+			for k := range a.convSelected {
+				if !valid[k] {
+					delete(a.convSelected, k)
+				}
+			}
 			a.convLoaded = true
 			a.convLoading = false
 			a.convUpdatedAt = nowMS()
@@ -508,8 +518,13 @@ func (a *app) sessionRow(c *ui.Context, s Session) {
 			open := ui.Button(c, "").Padding(6, 10).Radius(7).Label("复制打开")
 			open.Children(func() { ui.Icon(c, ico.external).FontSize(12); ui.Text(c, "复制打开").FontSize(12) })
 			if open.Clicked() {
-				mygo.Clipboard.WriteText(convOpenCommand(s))
-				a.toastMsg("已复制打开命令（含工作目录），粘到终端即可", false)
+				cmd := convOpenCommand(s)
+				if cmd == "" {
+					a.toastMsg("无法为这条会话生成打开命令", true)
+				} else {
+					mygo.Clipboard.WriteText(cmd)
+					a.toastMsg("已复制打开命令（含工作目录），粘到终端即可", false)
+				}
 			}
 			if convCanDelete(s) {
 				del := ui.Button(c, "").Padding(6, 10).Radius(7).Label("删除")
@@ -656,9 +671,9 @@ func (a *app) agentRow(c *ui.Context, ag AgentStatus) {
 			cur = "未知"
 		}
 		ui.Textf(c, "v%s", cur).FontSize(12).TextColor(t.Text).Selectable()
-		if ag.Latest != "" && ag.Latest != ag.Version {
+		if ag.Updatable {
 			ui.Textf(c, "→ v%s", ag.Latest).FontSize(12).Bold().TextColor(brandIndigo)
-		} else if ag.Latest == ag.Version && ag.Version != "" {
+		} else if ag.Latest != "" && ag.Version != "" {
 			ui.Text(c, "已是最新").FontSize(11).TextColor(t.Success)
 		}
 		ui.Spacer(c)
@@ -759,7 +774,7 @@ func rankRow(c *ui.Context, i int, it RankItem, max int64, accent ui.Color, t *u
 					ratio = 0.02
 				}
 				fill := ui.Box(c).Height(4).Radius(2).Background(accent)
-				barFill := fill.Width(float32(ratio) * 100)
+				barFill := fill.WidthPercent(float32(ratio) * 100)
 				barFill.Children(func() {})
 			})
 		})
@@ -788,6 +803,8 @@ func convAgentName(id string) string {
 
 func agentColor(t *ui.Theme, id string) ui.Color {
 	switch id {
+	case "rpi":
+		return brandViolet
 	case "claude":
 		return t.Warning
 	case "codex":
