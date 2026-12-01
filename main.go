@@ -54,8 +54,8 @@ type app struct {
 	convFilter    string
 	convPage      int
 	convCounts    map[string]int
-	pendingDelete []Session        // 待确认删除（单选 / 多选统一走这里）
 	convSelected  map[string]*bool // 多选勾选状态，key = sessionKey
+	convDeleting  bool             // 批量删除进行中（后台删除，避免卡 UI）
 	convUpdatedAt int64
 
 	// 更新
@@ -124,29 +124,33 @@ func (a *app) reloadConversations() {
 	a.convLoading = true
 	go func() {
 		sessions := scanConversations()
-		sort.Slice(sessions, func(i, j int) bool { return sessions[i].Modified > sessions[j].Modified })
-		counts := map[string]int{}
-		for _, s := range sessions {
-			counts[s.Agent]++
-		}
-		// 只保留仍然存在的会话的勾选状态，避免 convSelected 随刷新无限增长。
-		valid := make(map[string]bool, len(sessions))
-		for _, s := range sessions {
-			valid[sessionKey(s)] = true
-		}
 		a.win.Update(func() {
-			a.sessions = sessions
-			a.convCounts = counts
-			for k := range a.convSelected {
-				if !valid[k] {
-					delete(a.convSelected, k)
-				}
-			}
-			a.convLoaded = true
+			a.applySessionsLocked(sessions)
 			a.convLoading = false
-			a.convUpdatedAt = nowMS()
 		})
 	}()
+}
+
+// applySessionsLocked —— 把扫描结果写进界面状态（必须在 win.Update 内调用）。
+//
+// 顺便清掉已不存在会话的勾选状态，避免 convSelected 随刷新无限增长。
+func (a *app) applySessionsLocked(sessions []Session) {
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].Modified > sessions[j].Modified })
+	counts := map[string]int{}
+	valid := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		counts[s.Agent]++
+		valid[sessionKey(s)] = true
+	}
+	for k := range a.convSelected {
+		if !valid[k] {
+			delete(a.convSelected, k)
+		}
+	}
+	a.sessions = sessions
+	a.convCounts = counts
+	a.convLoaded = true
+	a.convUpdatedAt = nowMS()
 }
 
 func (a *app) reloadAgents() {
@@ -319,6 +323,49 @@ func (a *app) clearSelection() {
 	}
 }
 
+// deleteSessions —— 直接删除（不再弹确认横幅）。
+//
+// 会话文件会移进回收站，可以恢复；删除放到后台 goroutine 里跑，
+// 避免多条批量删除时把 UI 卡住。完成后静默刷新列表，不弹成功提示。
+func (a *app) deleteSessions(list []Session) {
+	if len(list) == 0 || a.convDeleting {
+		return
+	}
+	batch := make([]Session, len(list))
+	copy(batch, list)
+	a.convDeleting = true
+	a.convLoading = true
+	a.clearSelection()
+	go func() {
+		ok, failed := 0, 0
+		var firstErr error
+		for _, s := range batch {
+			if err := convDelete(s); err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				ok++
+			}
+		}
+		sessions := scanConversations()
+		a.win.Update(func() {
+			a.applySessionsLocked(sessions)
+			a.convLoading = false
+			a.convDeleting = false
+			// 全部失败才提示；删成功不弹绿条。
+			if ok == 0 && failed > 0 {
+				msg := "删除失败"
+				if firstErr != nil {
+					msg = "删除失败：" + firstErr.Error()
+				}
+				a.toastMsg(msg, true)
+			}
+		})
+	}()
+}
+
 func (a *app) chatView(c *ui.Context) {
 	t := c.Theme()
 	ico := icons
@@ -397,46 +444,6 @@ func (a *app) chatView(c *ui.Context) {
 			ui.Text(c, a.convErr).TextColor(t.Danger).Padding(6, 20)
 		}
 
-		// 删除确认横幅（单选 / 批量统一）
-		if len(a.pendingDelete) > 0 {
-			pending := a.pendingDelete
-			label := ""
-			if len(pending) == 1 {
-				label = fmt.Sprintf("删除对话「%s」？会话文件会移进系统回收站。", trunc(pending[0].Title, 36))
-			} else {
-				label = fmt.Sprintf("删除选中的 %d 条对话？所有会话文件都会移进系统回收站。", len(pending))
-			}
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(4, 22, 0, 22).Padding(12, 16).Radius(10).
-				Background(t.Surface).Border(1, t.Danger).Children(func() {
-				ui.Icon(c, ico.trash).FontSize(16).TextColor(t.Danger)
-				ui.Text(c, label).FontSize(13)
-				ui.Spacer(c)
-				if ui.Button(c, "取消").Padding(7, 14).Clicked() {
-					a.pendingDelete = nil
-				}
-				del := ui.Button(c, "").Padding(7, 14).Radius(8).Gradient(ui.Hex("#EF4444"), ui.Hex("#DC2626"), 135).Label("确认删除")
-				del.Children(func() { ui.Text(c, "确认删除").FontSize(12).Bold().TextColor(ui.Hex("#FFFFFF")) })
-				if del.Clicked() {
-					ok, failed := 0, 0
-					for _, s := range pending {
-						if err := convDelete(s); err != nil {
-							failed++
-						} else {
-							ok++
-						}
-					}
-					if failed > 0 {
-						a.toastMsg(fmt.Sprintf("已删除 %d 条，%d 条失败", ok, failed), true)
-					} else {
-						a.toastMsg(fmt.Sprintf("已删除 %d 条，会话已移进回收站", ok), false)
-					}
-					a.clearSelection()
-					a.pendingDelete = nil
-					a.reloadConversations()
-				}
-			})
-		}
-
 		// 批量操作栏（勾选任意会话后出现）
 		selected := a.selectedSessions()
 		if len(selected) > 0 {
@@ -459,7 +466,7 @@ func (a *app) chatView(c *ui.Context) {
 				del := ui.Button(c, "").Padding(6, 12).Radius(8).Gradient(ui.Hex("#EF4444"), ui.Hex("#DC2626"), 135).Label("批量删除")
 				del.Children(func() { ui.Text(c, "批量删除").FontSize(12).Bold().TextColor(ui.Hex("#FFFFFF")) })
 				if del.Clicked() {
-					a.pendingDelete = selected
+					a.deleteSessions(selected)
 				}
 			})
 		}
@@ -533,7 +540,7 @@ func (a *app) sessionRow(c *ui.Context, s Session) {
 					ui.Text(c, "删除").FontSize(12).TextColor(t.Danger)
 				})
 				if del.Clicked() {
-					a.pendingDelete = []Session{s}
+					a.deleteSessions([]Session{s})
 				}
 			}
 		})

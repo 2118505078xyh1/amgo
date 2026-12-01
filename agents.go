@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -505,6 +507,13 @@ func dshVersionOf(exe string) string {
 	if exe == "" {
 		return ""
 	}
+	// 1) 读安装目录里的静态版本文件：零进程、零网络，DSH 开着也照样准。
+	//    0.2.x 是 resources/runtime/primary-runtime/runtime.json 的 desktopVersion，
+	//    旧版是 resources/app.asar 内 package.json 的 version。
+	if v := dshVersionFromDisk(exe); v != "" {
+		return v
+	}
+	// 2) 已知 cli.js 路径（ELECTRON_RUN_AS_NODE，约 40ms）。
 	cli := filepath.Join(filepath.Dir(exe), "resources", "app.asar", "dsh", "node_modules",
 		"@deepseek-ai", "dsh-desktop-host", "lib", "cli.js")
 	if isAgentFile(cli) {
@@ -521,8 +530,89 @@ func dshVersionOf(exe string) string {
 			}
 		}
 	}
-	// 兜底：直接 --version，流式读，抓到版本就 kill。
+	// 3) 兜底：直接 --version，流式读，抓到版本就 kill。
 	return dshVersionFromStream(exe)
+}
+
+// dshVersionFromDisk —— 从 DSH 安装目录的静态文件里读现版本。
+//
+// 为什么需要它：DSH 已经在运行时，再启动一个 "<exe> --version" 会因为单实例 /
+// 缓存目录被占用而直接退出（只打印 Electron 的 ERROR 行），拿不到版本号，
+// 面板上就显示「未知」。静态文件不受这个影响。
+func dshVersionFromDisk(exe string) string {
+	root := filepath.Dir(exe)
+	// 新版：{"desktopVersion":"0.2.3-alpha.2", ...}
+	if data, err := os.ReadFile(filepath.Join(root, "resources", "runtime", "primary-runtime", "runtime.json")); err == nil {
+		var doc struct {
+			DesktopVersion string `json:"desktopVersion"`
+		}
+		if json.Unmarshal(data, &doc) == nil {
+			if v := strings.TrimSpace(doc.DesktopVersion); v != "" {
+				return v
+			}
+		}
+	}
+	// 旧版：app.asar 的 package.json（asar 头是 pickle：u32 size + json 头）。
+	if v := asarPackageVersion(filepath.Join(root, "resources", "app.asar")); v != "" {
+		return v
+	}
+	return ""
+}
+
+// asarPackageVersion —— 从 app.asar 头里取出 /package.json 的 version。
+// 只解析 asar 的索引，不整块读文件（app.asar 可能上百 MB）。
+func asarPackageVersion(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	var head [8]byte
+	if _, err := io.ReadFull(f, head[:]); err != nil {
+		return ""
+	}
+	headerSize := int64(binary.LittleEndian.Uint32(head[4:8]))
+	if headerSize <= 0 || headerSize > 64<<20 {
+		return ""
+	}
+	buf := make([]byte, headerSize)
+	if _, err := io.ReadFull(f, buf); err != nil || len(buf) < 8 {
+		return ""
+	}
+	jsonLen := int64(binary.LittleEndian.Uint32(buf[4:8]))
+	if jsonLen <= 0 || jsonLen > headerSize-8 {
+		return ""
+	}
+	var index struct {
+		Files map[string]struct {
+			Offset string `json:"offset"`
+			Size   int64  `json:"size"`
+		} `json:"files"`
+	}
+	if json.Unmarshal(buf[8:8+jsonLen], &index) != nil {
+		return ""
+	}
+	pkg, ok := index.Files["package.json"]
+	if !ok || pkg.Size <= 0 || pkg.Size > 1<<20 {
+		return ""
+	}
+	off, err := strconv.ParseInt(pkg.Offset, 10, 64)
+	if err != nil || off <= 0 {
+		return ""
+	}
+	base := int64(8) + headerSize
+	body := make([]byte, pkg.Size)
+	if _, err := f.ReadAt(body, base+off); err != nil {
+		return ""
+	}
+	var doc struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Version)
 }
 
 // dshVersionFromStream —— 启动 "<exe> --version"，逐行读 stdout/stderr，
